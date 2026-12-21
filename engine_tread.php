@@ -3,18 +3,8 @@ declare(strict_types=1);
 
 /**
  * ============================================================================
- * CLASS 1: TreadEngine
+ * CLASS 1: TreadEngine (CAP GA Input + Auto Lereng WT + 2 Antena + Marking)
  * ============================================================================
- * Mesin kalkulasi geometri Tread fleksibel (1–5 Compound):
- * - Mode Input  : 'symmetric' (setengah) & 'asymmetric' (penuh).
- * - Auto Full   : Jika Simetris + Antena aktif, input setengah otomatis
- *                 dicerminkan ke penampang penuh agar offset antena terlihat.
- * - Offset CL   : Diukur dari CL ke garis dinding terdekat antena
- *                 (+ Kanan: dinding kiri terkunci; - Kiri: dinding kanan terkunci;
- *                  0 Tengah: setengah lebar kiri & setengah lebar kanan).
- * - Lapisan     : Cap Tread (wajib), Base Tread (opsional), Under Tread (opsional),
- *                 Wing Tip 0–4+ segmen lereng lurus (opsional), & Antena
- *                 (Gabung ke UT gaya TXE055 atau Baris Mandiri / Opsi A).
  */
 class TreadEngine
 {
@@ -24,6 +14,19 @@ class TreadEngine
         'ut'   => ['fill' => '#fef3c7', 'stroke' => '#d97706'],
         'wt'   => ['fill' => '#dcfce7', 'stroke' => '#059669'],
         'ant'  => ['fill' => '#fce7f3', 'stroke' => '#db2777'],
+    ];
+
+    public const MARKING_COLORS = [
+        'MERAH'  => ['hex' => '#dc2626', 'text' => '#b91c1c'],
+        'ORANGE' => ['hex' => '#f97316', 'text' => '#c2410c'],
+        'KUNING' => ['hex' => '#facc15', 'text' => '#a16207'],
+        'HIJAU'  => ['hex' => '#16a34a', 'text' => '#15803d'],
+        'BIRU'   => ['hex' => '#2563eb', 'text' => '#1d4ed8'],
+        'PUTIH'  => ['hex' => '#ffffff', 'text' => '#111111'],
+        'HITAM'  => ['hex' => '#111111', 'text' => '#111111'],
+        'UNGU'   => ['hex' => '#9333ea', 'text' => '#7e22ce'],
+        'PINK'   => ['hex' => '#ec4899', 'text' => '#be185d'],
+        'COKLAT' => ['hex' => '#92400e', 'text' => '#78350f'],
     ];
 
     private static function computeMetrics(float $areaMm2, float $lengthMm, float $grav): array
@@ -65,9 +68,7 @@ class TreadEngine
 
         $xs = [$xStart, $xEnd];
         foreach ($pts as $p) {
-            if ($p['x'] > $xStart + 1e-7 && $p['x'] < $xEnd - 1e-7) {
-                $xs[] = $p['x'];
-            }
+            if ($p['x'] > $xStart + 1e-7 && $p['x'] < $xEnd - 1e-7) $xs[] = $p['x'];
         }
         $xs = array_values(array_unique(array_map(static fn($v): float => round((float)$v, 6), $xs)));
         sort($xs);
@@ -77,58 +78,9 @@ class TreadEngine
             $a = $xs[$i];
             $b = $xs[$i + 1];
             if ($b - $a < 1e-7) continue;
-            $y1 = self::evalCurve($pts, $a);
-            $y2 = self::evalCurve($pts, $b);
-            $area += 0.5 * ($y1 + $y2) * ($b - $a);
+            $area += 0.5 * (self::evalCurve($pts, $a) + self::evalCurve($pts, $b)) * ($b - $a);
         }
         return $area;
-    }
-
-    private static function parseWingSide(array $w, bool $wtEnabled): array
-    {
-        if (!$wtEnabled) {
-            return [
-                'has_wing'    => false,
-                'segments'    => [],
-                'ut_stop_seg' => 0,
-                'inner_w'     => 0.0,
-                'outer_w'     => 0.0,
-                'total_w'     => 0.0,
-                'tip_ga'      => 0.0,
-            ];
-        }
-
-        if (isset($w['segments']) && is_array($w['segments'])) {
-            $rawSegs = array_values(array_map('floatval', $w['segments']));
-            $segs    = array_values(array_filter($rawSegs, static fn(float $v): bool => $v > 1e-6));
-            $utStop  = max(0, min(count($segs), (int)($w['ut_stop_seg'] ?? 1)));
-        } else {
-            $inW  = max(0.0, (float)($w['inner_w'] ?? 0.0));
-            $outW = max(0.0, (float)($w['outer_w'] ?? 0.0));
-            $segs = [];
-            if ($inW > 1e-6) $segs[] = $inW;
-            if ($outW > 1e-6) $segs[] = $outW;
-            $utStop = ($inW > 1e-6) ? 1 : 0;
-        }
-
-        $innerW = 0.0;
-        $outerW = 0.0;
-        foreach ($segs as $i => $val) {
-            if ($i < $utStop) $innerW += $val;
-            else $outerW += $val;
-        }
-        $totalW = $innerW + $outerW;
-        $tipGa  = max(0.0, (float)($w['tip_ga'] ?? 0.5));
-
-        return [
-            'has_wing'    => ($totalW > 1e-6),
-            'segments'    => $segs,
-            'ut_stop_seg' => $utStop,
-            'inner_w'     => round($innerW, 6),
-            'outer_w'     => round($outerW, 6),
-            'total_w'     => round($totalW, 6),
-            'tip_ga'      => round($tipGa, 6),
-        ];
     }
 
     private static function wingDiagOffsetAtY(float $y, float $ySh, float $innerW): float
@@ -138,9 +90,65 @@ class TreadEngine
         return round($innerW * ($ySh - $y) / $ySh, 6);
     }
 
+    /**
+     * Parsing & kalkulasi posisi berantai Marking (M1 dari CL, M2 dari M1, M3 dari M2).
+     */
+    public static function resolveMarking(array $input, float $totalWidth): array
+    {
+        $m       = $input['marking'] ?? [];
+        $meta    = $input['meta'] ?? [];
+        $enabled = !empty($m['enabled']);
+        $side    = (($m['side'] ?? 'right') === 'left') ? 'left' : 'right';
+        $bigCode = trim((string)($m['big_code'] ?? ''));
+        if ($bigCode === '') $bigCode = trim((string)($meta['code_no'] ?? $meta['die_no'] ?? ''));
+
+        $rawSlots = is_array($m['slots'] ?? null) ? array_slice(array_values($m['slots']), 0, 3) : [];
+        $active   = [];
+        $cum      = 0.0;
+
+        if ($enabled) {
+            foreach ($rawSlots as $idx => $slot) {
+                $dist = max(0.0, (float)($slot['distance'] ?? 0.0));
+                if ($dist <= 1e-6) continue;
+                $colorName = strtoupper(trim((string)($slot['color'] ?? 'MERAH')));
+                if ($colorName === 'ORANYE') $colorName = 'ORANGE';
+                if (!isset(self::MARKING_COLORS[$colorName])) $colorName = 'MERAH';
+                $palette = self::MARKING_COLORS[$colorName];
+                $cum = round($cum + $dist, 3);
+                $active[] = [
+                    'slot_no' => $idx + 1,
+                    'dist'    => round($dist, 3),
+                    'cum_cl'  => $cum,
+                    'color'   => $colorName,
+                    'hex'     => $palette['hex'],
+                    'text'    => $palette['text'],
+                ];
+            }
+        }
+
+        $warnings = [];
+        if ($enabled && $cum > 90.0) {
+            $warnings[] = 'Jarak marking terjauh (' . round($cum, 1) . ' mm) melebihi batas skala penggaris 90 mm.';
+        }
+        $halfW = $totalWidth > 0 ? ($totalWidth / 2.0) : 0.0;
+        if ($enabled && $halfW > 0 && $cum > $halfW) {
+            $warnings[] = 'Jarak marking terjauh (' . round($cum, 1) . ' mm) melebihi setengah lebar tread (' . round($halfW, 1) . ' mm).';
+        }
+
+        return [
+            'enabled'  => $enabled,
+            'side'     => $side,
+            'big_code' => $bigCode,
+            'slots'    => $active,
+            'max_cum'  => $cum,
+            'warning'  => implode(' ', $warnings),
+        ];
+    }
+
     public static function calculate(array $input): array
     {
         $errors      = [];
+        $warnings    = [];
         $treadType   = (($input['tread_type'] ?? 'symmetric') === 'asymmetric') ? 'asymmetric' : 'symmetric';
         $isSymInput  = ($treadType === 'symmetric');
         $meta        = $input['meta'] ?? [];
@@ -150,41 +158,17 @@ class TreadEngine
         $utGa        = $utEnabled ? max(0.0, (float)($input['ut_ga'] ?? 0.0)) : 0.0;
         $baseEnabled = !empty($input['base_enabled']);
         $baseGa      = $baseEnabled ? max(0.0, (float)($input['base_ga'] ?? 0.0)) : 0.0;
+
         $wtEnabled   = !empty($input['wt_enabled']);
+        $crownStop   = $wtEnabled ? max(0, (int)($input['crown_stop'] ?? 2)) : 0;
         $wingSame    = $isSymInput ? true : !empty($input['wing_same']);
+        $wtBotWR     = $wtEnabled ? max(0.0, (float)($input['wt_bottom_r'] ?? 0.0)) : 0.0;
+        $wtBotWL     = $wtEnabled ? ($wingSame ? $wtBotWR : max(0.0, (float)($input['wt_bottom_l'] ?? 0.0))) : 0.0;
+        $wtTipGa     = $wtEnabled ? max(0.0, (float)($input['wt_tip_ga'] ?? 0.5)) : 0.0;
 
-        $inCrownSegs = array_values(array_map('floatval', $input['crown_segments'] ?? []));
-        $inCrownCap  = array_values(array_map('floatval', $input['crown_cap_gas'] ?? []));
-
-        if (count($inCrownSegs) < 1 || count($inCrownCap) !== count($inCrownSegs) + 1) {
-            $errors[] = 'Kontur Crown: jumlah titik CAP GA harus tepat (Jumlah Segmen Crown + 1).';
-        }
-        foreach ($inCrownSegs as $i => $seg) {
-            if ($seg <= 0) {
-                $errors[] = 'Segmen Crown #' . ($i + 1) . ' harus lebih besar dari 0 mm.';
-                break;
-            }
-        }
-        foreach ($inCrownCap as $i => $cg) {
-            if ($cg < 0) {
-                $errors[] = 'CAP GA pada titik #' . $i . ' tidak boleh negatif.';
-                break;
-            }
-        }
-
-        if ($utEnabled && $utGa <= 0) {
-            $errors[] = 'Under Tread aktif: ketebalan UT GA harus lebih besar dari 0 mm.';
-        }
-        if ($baseEnabled && $baseGa <= 0) {
-            $errors[] = 'Base Tread aktif: ketebalan Base GA harus lebih besar dari 0 mm.';
-        }
-
-        $wR = self::parseWingSide($input['wing_right'] ?? [], $wtEnabled);
-        $wL = $wingSame ? $wR : self::parseWingSide($input['wing_left'] ?? [], $wtEnabled);
-
-        if ($wtEnabled && !$wR['has_wing'] && ($isSymInput || !$wL['has_wing'])) {
-            $errors[] = 'Wing Tip (WT) aktif: isi minimal 1 segmen Wing dengan lebar > 0 mm (atau matikan centang WT jika tanpa Wing Tip).';
-        }
+        $inSegs   = array_values(array_map('floatval', $input['segments'] ?? []));
+        $inCapGas = array_values(array_map('floatval', $input['cap_gas'] ?? []));
+        $nInSegs  = count($inSegs);
 
         $antIn      = $input['antenna'] ?? [];
         $antEn      = !empty($antIn['enabled']);
@@ -193,132 +177,203 @@ class TreadEngine
         $antWidth   = max(0.0, (float)($antIn['width'] ?? 0.0));
         $antFormula = (($antIn['area_mode'] ?? 'tot_ga') === 'cap_ga') ? 'cap_ga' : 'tot_ga';
 
+        if ($nInSegs < 1 || count($inCapGas) !== $nInSegs + 1) {
+            $errors[] = 'Kontur luar: jumlah titik CAP GA harus tepat (Jumlah Segmen + 1).';
+        }
+        foreach ($inSegs as $i => $seg) {
+            if ($seg <= 0) {
+                $errors[] = 'Lebar segmen #' . ($i + 1) . ' harus > 0 mm.';
+                break;
+            }
+        }
+        if ($utEnabled && $utGa <= 0) $errors[] = 'Under Tread aktif: ketebalan UT GA harus > 0 mm.';
+        if ($baseEnabled && $baseGa <= 0) $errors[] = 'Base Tread aktif: ketebalan Base GA harus > 0 mm.';
+        if ($wtEnabled) {
+            if ($crownStop < 1) {
+                $errors[] = 'Wing Tip aktif: Crown Stop minimal 1 segmen (matikan centang WT jika tanpa Wing Tip).';
+            } elseif ($isSymInput && $crownStop >= $nInSegs) {
+                $errors[] = "Crown Stop ({$crownStop}) terlalu besar — minimal tersisa 1 segmen Crown.";
+            } elseif (!$isSymInput && ($crownStop * 2) >= $nInSegs) {
+                $errors[] = "Crown Stop ({$crownStop} kiri + {$crownStop} kanan) terlalu besar untuk {$nInSegs} segmen.";
+            }
+            if ($wtBotWR <= 0 || (!$isSymInput && !$wingSame && $wtBotWL <= 0)) {
+                $errors[] = 'Wing Tip aktif: Width WT harus > 0 mm.';
+            }
+        }
         if ($antEn) {
-            if ($antWidth <= 0) {
-                $errors[] = 'Antena aktif: lebar antena harus lebih besar dari 0 mm.';
-            }
+            if ($antWidth <= 0) $errors[] = 'Antena aktif: Width antena harus > 0 mm.';
             if ($antMode === 'merge_ut' && (!$utEnabled || $utGa <= 0)) {
-                $errors[] = 'Mode Antena "Gabung ke Under Tread" membutuhkan Under Tread aktif (UT GA > 0 mm). Gunakan mode "Baris Mandiri" jika tanpa Under Tread.';
+                $errors[] = 'Antena mode Gabung UT membutuhkan Under Tread aktif. Gunakan mode Compd Terpisah jika tanpa UT.';
             }
         }
 
-        if (!empty($errors)) {
-            return [
-                'errors'           => $errors,
-                'tread_type'       => $treadType,
-                'is_half_draw'     => ($isSymInput && !$antEn),
-                'meta'             => $meta,
-                'cap_extruder'     => $capExtruder,
-                'ut_enabled'       => $utEnabled,
-                'ut_ga'            => $utGa,
-                'base_enabled'     => $baseEnabled,
-                'base_ga'          => $baseGa,
-                'wt_enabled'       => $wtEnabled,
-                'antenna_mode'     => $antMode,
-                'total_width'      => 0.0,
-                'crown_width'      => 0.0,
-                'ut_width'         => 0.0,
-                'base_width'       => 0.0,
-                'cap_width'        => 0.0,
-                'total_area_cm2'   => 0.0,
-                'antenna_area_cm2' => 0.0,
-                'rows_by_key'      => [],
-                'table_rows'       => [],
-                'geom'             => null,
-            ];
-        }
+        $emptyReturn = static fn(array $errs, array $warns = []): array => [
+            'errors'           => $errs,
+            'warnings'         => $warns,
+            'tread_type'       => $treadType,
+            'is_half_draw'     => ($isSymInput && !$antEn),
+            'meta'             => $meta,
+            'cap_extruder'     => $capExtruder,
+            'ut_enabled'       => $utEnabled,
+            'ut_ga'            => $utGa,
+            'base_enabled'     => $baseEnabled,
+            'base_ga'          => $baseGa,
+            'wt_enabled'       => $wtEnabled,
+            'crown_stop'       => $crownStop,
+            'wt_tip_ga'        => $wtTipGa,
+            'antenna_mode'     => $antMode,
+            'total_width'      => 0.0,
+            'crown_width'      => 0.0,
+            'ut_width'         => 0.0,
+            'base_width'       => 0.0,
+            'cap_width'        => 0.0,
+            'total_area_cm2'   => 0.0,
+            'antenna_area_cm2' => 0.0,
+            'max_gauge'        => 0.0,
+            'rows_by_key'      => [],
+            'table_rows'       => [],
+            'marking'          => self::resolveMarking($input, 0.0),
+            'geom'             => null,
+        ];
 
-        // Simetris + Non-Antena -> Gambar Setengah (x2); Simetris + Antena -> Auto-Full
+        if (!empty($errors)) return $emptyReturn($errors);
+
+        // Simetris + Non-Antena -> Gambar Half (x2); Simetris + Antena -> Auto-Full
         $isHalfDraw = $isSymInput && !$antEn;
-
         if ($isSymInput && $antEn) {
-            $crownSegs = array_merge(array_reverse($inCrownSegs), $inCrownSegs);
-            $crownCap  = array_merge(array_reverse(array_slice($inCrownCap, 1)), $inCrownCap);
-            $wL        = $wR;
+            $segs    = array_merge(array_reverse($inSegs), $inSegs);
+            $capGas  = array_merge(array_reverse(array_slice($inCapGas, 1)), $inCapGas);
+            $wtBotWL = $wtBotWR;
         } else {
-            $crownSegs = $inCrownSegs;
-            $crownCap  = $inCrownCap;
+            $segs   = $inSegs;
+            $capGas = $inCapGas;
         }
+
+        // Bangun daftar koordinat X kumulatif dari lebar segmen total
+        $xs = [0.0];
+        $cx = 0.0;
+        foreach ($segs as $seg) {
+            $cx += $seg;
+            $xs[] = round($cx, 6);
+        }
+        $nPts = count($xs);
+        $nSeg = count($segs);
+
+        $hasWingR = $wtEnabled && $crownStop > 0;
+        $hasWingL = !$isHalfDraw && $wtEnabled && $crownStop > 0;
+        $idxShL   = $hasWingL ? $crownStop : 0;
+        $idxShR   = $hasWingR ? ($nSeg - $crownStop) : $nSeg;
 
         $yUtTop   = $utEnabled ? $utGa : 0.0;
         $yBaseTop = $yUtTop + ($baseEnabled ? $baseGa : 0.0);
 
-        $hasWingR = $wR['has_wing'];
-        $hasWingL = !$isHalfDraw && $wL['has_wing'];
-
-        $drawStartCrownX = $hasWingL ? $wL['total_w'] : 0.0;
-
+        // Susun titik Crown dari input CAP GA -> TOTAL GA = CAP GA + UT GA + Base GA
         $crownPtsCap = [];
         $crownPtsTot = [];
-        $cx = $drawStartCrownX;
-        foreach ($crownCap as $i => $cg) {
-            if ($i > 0) $cx += $crownSegs[$i - 1];
-            $rx = round($cx, 6);
-            $crownPtsCap[] = ['x' => $rx, 'y' => round($cg, 6)];
-            $crownPtsTot[] = ['x' => $rx, 'y' => round($cg + $yBaseTop, 6)];
+        for ($i = $idxShL; $i <= $idxShR; $i++) {
+            $cg = (float)$capGas[$i];
+            if ($cg < -1e-6) {
+                $errors[] = "CAP GA pada titik Crown #{$i} tidak boleh negatif.";
+                break;
+            }
+            $cg = round(max(0.0, $cg), 6);
+            $crownPtsCap[] = ['x' => $xs[$i], 'y' => $cg];
+            $crownPtsTot[] = ['x' => $xs[$i], 'y' => round($cg + $yBaseTop, 6)];
+        }
+        if (!empty($errors)) return $emptyReturn($errors);
+
+        $xShL  = $xs[$idxShL];
+        $yShL  = $crownPtsTot[0]['y'];
+        $xShR  = $xs[$idxShR];
+        $yShR  = $crownPtsTot[count($crownPtsTot) - 1]['y'];
+        $xTotL = 0.0;
+        $xTotR = $xs[$nPts - 1];
+
+        $wingTotalWR = $hasWingR ? round($xTotR - $xShR, 6) : 0.0;
+        $wingTotalWL = $hasWingL ? round($xShL - $xTotL, 6) : 0.0;
+
+        if ($hasWingR && $wtBotWR > $wingTotalWR + 1e-4) {
+            $errors[] = "Width WT Kanan ({$wtBotWR} mm) melebihi lebar total segmen WT (" . round($wingTotalWR, 2) . " mm).";
+        }
+        if ($hasWingL && $wtBotWL > $wingTotalWL + 1e-4) {
+            $errors[] = "Width WT Kiri ({$wtBotWL} mm) melebihi lebar total segmen WT (" . round($wingTotalWL, 2) . " mm).";
+        }
+        if (!empty($errors)) return $emptyReturn($errors);
+
+        // Peringatan halus jika Asimetris + opsi L/R aktif tetapi total lebar segmen WT kiri vs kanan beda
+        if (!$isSymInput && $hasWingL && $hasWingR && $wingSame && abs($wingTotalWL - $wingTotalWR) > 1e-4) {
+            $warnings[] = 'Catatan: Total lebar segmen WT kiri (' . round($wingTotalWL, 2) . ' mm) berbeda dengan kanan (' . round($wingTotalWR, 2) . ' mm) sementara opsi "L/R" aktif.';
         }
 
-        $xShL = $crownPtsTot[0]['x'];
-        $yShL = $crownPtsTot[0]['y'];
-        $xShR = $crownPtsTot[count($crownPtsTot) - 1]['x'];
-        $yShR = $crownPtsTot[count($crownPtsTot) - 1]['y'];
+        // Susun kurva kontur luar penuh: lereng atas WT otomatis ditarik lurus Bahu <-> GA Ujung WT
+        $outerPts = [];
+        for ($i = 0; $i < $nPts; $i++) {
+            if ($hasWingL && $i < $idxShL) {
+                $t = ($wingTotalWL > 1e-6) ? ($xs[$i] / $wingTotalWL) : 0.0;
+                $y = round($wtTipGa + $t * ($yShL - $wtTipGa), 6);
+                $outerPts[] = ['x' => $xs[$i], 'y' => $y, 'zone' => ($i === 0 ? 'wt_tip' : 'wt_mid')];
+            } elseif ($hasWingR && $i > $idxShR) {
+                $t = ($wingTotalWR > 1e-6) ? (($xs[$i] - $xShR) / $wingTotalWR) : 1.0;
+                $y = round($yShR + $t * ($wtTipGa - $yShR), 6);
+                $outerPts[] = ['x' => $xs[$i], 'y' => $y, 'zone' => ($i === $nPts - 1 ? 'wt_tip' : 'wt_mid')];
+            } else {
+                $y = round(max(0.0, (float)$capGas[$i]) + $yBaseTop, 6);
+                $outerPts[] = ['x' => $xs[$i], 'y' => $y, 'zone' => 'crown'];
+            }
+        }
 
+        $innerWR        = $hasWingR ? max(0.0, round($wingTotalWR - $wtBotWR, 6)) : 0.0;
+        $innerWL        = $hasWingL ? max(0.0, round($wingTotalWL - $wtBotWL, 6)) : 0.0;
         $drawCrownWidth = $xShR - $xShL;
+        $drawWidth      = $xTotR - $xTotL;
+        $xCl            = $isHalfDraw ? 0.0 : round($drawWidth / 2.0, 6);
 
-        // Titik potong garis dalam WT sisi Kanan
-        $offUtTopR   = $hasWingR ? self::wingDiagOffsetAtY($yUtTop, $yShR, $wR['inner_w']) : 0.0;
-        $offBaseTopR = $hasWingR ? self::wingDiagOffsetAtY($yBaseTop, $yShR, $wR['inner_w']) : 0.0;
-        $xUtBotR     = $hasWingR ? round($xShR + $wR['inner_w'], 6) : $xShR;
+        $offUtTopR   = $hasWingR ? self::wingDiagOffsetAtY($yUtTop, $yShR, $innerWR) : 0.0;
+        $offBaseTopR = $hasWingR ? self::wingDiagOffsetAtY($yBaseTop, $yShR, $innerWR) : 0.0;
+        $xUtBotR     = $hasWingR ? round($xShR + $innerWR, 6) : $xShR;
         $xUtTopR     = round($xShR + $offUtTopR, 6);
         $xBaseTopR   = round($xShR + $offBaseTopR, 6);
-        $xTotR       = $hasWingR ? round($xShR + $wR['total_w'], 6) : $xShR;
 
-        // Titik potong garis dalam WT sisi Kiri (hanya saat Full Draw)
-        $offUtTopL   = $hasWingL ? self::wingDiagOffsetAtY($yUtTop, $yShL, $wL['inner_w']) : 0.0;
-        $offBaseTopL = $hasWingL ? self::wingDiagOffsetAtY($yBaseTop, $yShL, $wL['inner_w']) : 0.0;
-        $xUtBotL     = $hasWingL ? round($xShL - $wL['inner_w'], 6) : $xShL;
+        $offUtTopL   = $hasWingL ? self::wingDiagOffsetAtY($yUtTop, $yShL, $innerWL) : 0.0;
+        $offBaseTopL = $hasWingL ? self::wingDiagOffsetAtY($yBaseTop, $yShL, $innerWL) : 0.0;
+        $xUtBotL     = $hasWingL ? round($xShL - $innerWL, 6) : $xShL;
         $xUtTopL     = round($xShL - $offUtTopL, 6);
         $xBaseTopL   = round($xShL - $offBaseTopL, 6);
-        $xTotL       = 0.0;
 
-        $drawWidth = $xTotR - $xTotL;
-        $xCl       = $isHalfDraw ? 0.0 : round($drawWidth / 2.0, 6);
-
-        // Luas & lebar komponen sebelum antena (konservasi eksak terhadap kontur luar)
         $crownCapArea  = self::integrateUnderCurve($crownPtsCap, $xShL, $xShR);
         $crownBaseArea = $baseEnabled ? ($drawCrownWidth * $baseGa) : 0.0;
         $crownUtArea   = $utEnabled ? ($drawCrownWidth * $utGa) : 0.0;
 
-        $utWingR   = ($hasWingR && $utEnabled) ? (0.5 * ($wR['inner_w'] + $offUtTopR) * min($yUtTop, $yShR)) : 0.0;
-        $baseWingR = ($hasWingR && $baseEnabled) ? (0.5 * ($offUtTopR + $offBaseTopR) * max(0.0, min($yBaseTop, $yShR) - min($yUtTop, $yShR))) : 0.0;
-        $capTailR  = $hasWingR ? (0.5 * $offBaseTopR * max(0.0, $yShR - $yBaseTop)) : 0.0;
-        $wtAreaR   = $hasWingR ? max(0.0, 0.5 * ($yShR + $wR['tip_ga']) * $wR['total_w'] - 0.5 * $wR['inner_w'] * $yShR) : 0.0;
-        $wtWidthR  = $hasWingR ? hypot($wR['total_w'], $yShR) : 0.0;
+        // Luas luar WT adalah trapesium lurus persis dari Bahu (ySh) ke Ujung (wtTipGa)
+        $outerWingAreaR = $hasWingR ? (0.5 * ($yShR + $wtTipGa) * $wingTotalWR) : 0.0;
+        $utWingR        = ($hasWingR && $utEnabled) ? (0.5 * ($innerWR + $offUtTopR) * min($yUtTop, $yShR)) : 0.0;
+        $baseWingR      = ($hasWingR && $baseEnabled) ? (0.5 * ($offUtTopR + $offBaseTopR) * max(0.0, min($yBaseTop, $yShR) - min($yUtTop, $yShR))) : 0.0;
+        $capTailR       = $hasWingR ? (0.5 * $offBaseTopR * max(0.0, $yShR - $yBaseTop)) : 0.0;
+        $wtAreaR        = $hasWingR ? max(0.0, $outerWingAreaR - 0.5 * $innerWR * $yShR) : 0.0;
+        $wtWidthR       = $hasWingR ? hypot($wingTotalWR, $yShR) : 0.0;
 
         if ($isHalfDraw) {
-            $totalWidth  = 2.0 * $xTotR;
-            $crownWidth  = 2.0 * $drawCrownWidth;
-            $utWidth     = $utEnabled ? (2.0 * $xUtBotR) : 0.0;
-            $baseWidth   = $baseEnabled ? (2.0 * $xUtTopR) : 0.0;
-            $capWidth    = 2.0 * $xBaseTopR;
-            $wtWidth     = $wtWidthR;
+            $totalWidth = 2.0 * $xTotR; $crownWidth = 2.0 * $drawCrownWidth;
+            $utWidth    = $utEnabled ? (2.0 * $xUtBotR) : 0.0;
+            $baseWidth  = $baseEnabled ? (2.0 * $xUtTopR) : 0.0;
+            $capWidth   = 2.0 * $xBaseTopR; $wtWidth = $wtWidthR;
 
             $areaCapMm2  = 2.0 * ($crownCapArea + $capTailR);
             $areaBaseMm2 = $baseEnabled ? (2.0 * ($crownBaseArea + $baseWingR)) : 0.0;
             $areaUtMm2   = $utEnabled ? (2.0 * ($crownUtArea + $utWingR)) : 0.0;
             $areaWtMm2   = 2.0 * $wtAreaR;
         } else {
-            $utWingL   = ($hasWingL && $utEnabled) ? (0.5 * ($wL['inner_w'] + $offUtTopL) * min($yUtTop, $yShL)) : 0.0;
-            $baseWingL = ($hasWingL && $baseEnabled) ? (0.5 * ($offUtTopL + $offBaseTopL) * max(0.0, min($yBaseTop, $yShL) - min($yUtTop, $yShL))) : 0.0;
-            $capTailL  = $hasWingL ? (0.5 * $offBaseTopL * max(0.0, $yShL - $yBaseTop)) : 0.0;
-            $wtAreaL   = $hasWingL ? max(0.0, 0.5 * ($yShL + $wL['tip_ga']) * $wL['total_w'] - 0.5 * $wL['inner_w'] * $yShL) : 0.0;
-            $wtWidthL  = $hasWingL ? hypot($wL['total_w'], $yShL) : 0.0;
+            $outerWingAreaL = $hasWingL ? (0.5 * ($yShL + $wtTipGa) * $wingTotalWL) : 0.0;
+            $utWingL        = ($hasWingL && $utEnabled) ? (0.5 * ($innerWL + $offUtTopL) * min($yUtTop, $yShL)) : 0.0;
+            $baseWingL      = ($hasWingL && $baseEnabled) ? (0.5 * ($offUtTopL + $offBaseTopL) * max(0.0, min($yBaseTop, $yShL) - min($yUtTop, $yShL))) : 0.0;
+            $capTailL       = $hasWingL ? (0.5 * $offBaseTopL * max(0.0, $yShL - $yBaseTop)) : 0.0;
+            $wtAreaL        = $hasWingL ? max(0.0, $outerWingAreaL - 0.5 * $innerWL * $yShL) : 0.0;
+            $wtWidthL       = $hasWingL ? hypot($wingTotalWL, $yShL) : 0.0;
 
-            $totalWidth  = $drawWidth;
-            $crownWidth  = $drawCrownWidth;
-            $utWidth     = $utEnabled ? ($xUtBotR - $xUtBotL) : 0.0;
-            $baseWidth   = $baseEnabled ? ($xUtTopR - $xUtTopL) : 0.0;
-            $capWidth    = $xBaseTopR - $xBaseTopL;
+            $totalWidth = $drawWidth; $crownWidth = $drawCrownWidth;
+            $utWidth    = $utEnabled ? ($xUtBotR - $xUtBotL) : 0.0;
+            $baseWidth  = $baseEnabled ? ($xUtTopR - $xUtTopL) : 0.0;
+            $capWidth   = $xBaseTopR - $xBaseTopL;
 
             if ($hasWingL && $hasWingR) $wtWidth = 0.5 * ($wtWidthL + $wtWidthR);
             elseif ($hasWingR) $wtWidth = $wtWidthR;
@@ -331,75 +386,60 @@ class TreadEngine
             $areaWtMm2   = $wtAreaL + $wtAreaR;
         }
 
-        // --------------------------------------------------------------------
-        // HITUNG ANTENA (ATURAN BARU: OFFSET = JARAK CL KE GARIS TERDEKAT)
-        // --------------------------------------------------------------------
         $antGeom    = null;
         $areaAntMm2 = 0.0;
-
         if ($antEn) {
             if (abs($antOffset) < 1e-6) {
-                // Tepat di tengah CL (setengah lebar ke kiri, setengah lebar ke kanan)
                 $ax1 = round($xCl - $antWidth / 2.0, 6);
                 $ax2 = round($xCl + $antWidth / 2.0, 6);
             } elseif ($antOffset > 0) {
-                // Sebelah kanan CL: dinding kiri (terdekat) terkunci di CL + offset,
-                // perubahan lebar menggeser dinding kanan (terjauh)
                 $ax1 = round($xCl + $antOffset, 6);
                 $ax2 = round($ax1 + $antWidth, 6);
             } else {
-                // Sebelah kiri CL: dinding kanan (terdekat) terkunci di CL + offset,
-                // perubahan lebar menggeser dinding kiri (terjauh)
                 $ax2 = round($xCl + $antOffset, 6);
                 $ax1 = round($ax2 - $antWidth, 6);
             }
 
             if ($ax1 < $xShL - 1e-6 || $ax2 > $xShR + 1e-6) {
-                $errors[] = 'Posisi Antena melewati batas Crown (X: ' . round($xShL, 1) . ' – ' . round($xShR, 1) . ' mm). Perkecil nilai Offset CL atau Lebar Antena.';
-            } else {
-                $antCapCut  = self::integrateUnderCurve($crownPtsCap, $ax1, $ax2);
-                $antBaseCut = $baseEnabled ? ($antWidth * $baseGa) : 0.0;
-                $antUtCut   = $utEnabled ? ($antWidth * $utGa) : 0.0;
-                $antFullCut = $antCapCut + $antBaseCut + $antUtCut;
+                $errors[] = 'Posisi Antena melewati batas Crown (X: ' . round($xShL, 1) . ' – ' . round($xShR, 1) . ' mm).';
+                return $emptyReturn($errors, $warnings);
+            }
 
-                if ($antMode === 'standalone') {
-                    // OPSI A: Antena mandiri menembus Y=0 -> TOT GA;
-                    // Cap, Base, & UT dikurangi tepat sebesar irisan masing-masing.
-                    $areaAntMm2  = $antFullCut;
+            $antCapCut  = self::integrateUnderCurve($crownPtsCap, $ax1, $ax2);
+            $antBaseCut = $baseEnabled ? ($antWidth * $baseGa) : 0.0;
+            $antUtCut   = $utEnabled ? ($antWidth * $utGa) : 0.0;
+            $antFullCut = $antCapCut + $antBaseCut + $antUtCut;
+
+            if ($antMode === 'standalone') {
+                $areaAntMm2  = $antFullCut;
+                $areaCapMm2  = max(0.0, $areaCapMm2 - $antCapCut);
+                $areaBaseMm2 = max(0.0, $areaBaseMm2 - $antBaseCut);
+                $areaUtMm2   = max(0.0, $areaUtMm2 - $antUtCut);
+            } else {
+                if ($antFormula === 'cap_ga') {
+                    $areaAntMm2  = $antCapCut + $antBaseCut;
                     $areaCapMm2  = max(0.0, $areaCapMm2 - $antCapCut);
                     $areaBaseMm2 = max(0.0, $areaBaseMm2 - $antBaseCut);
-                    $areaUtMm2   = max(0.0, $areaUtMm2 - $antUtCut);
+                    $areaUtMm2  += $areaAntMm2;
                 } else {
-                    // Mode Gabung ke UT (gaya TXE055): luas antena tetap dihitung mandiri,
-                    // lalu ditambahkan ke Under Tread.
-                    if ($antFormula === 'cap_ga') {
-                        $areaAntMm2  = $antCapCut + $antBaseCut;
-                        $areaCapMm2  = max(0.0, $areaCapMm2 - $antCapCut);
-                        $areaBaseMm2 = max(0.0, $areaBaseMm2 - $antBaseCut);
-                        $areaUtMm2  += $areaAntMm2;
-                    } else {
-                        // Standar lembar cetak (W x TOT GA dipindahkan ke UT)
-                        $areaAntMm2  = $antFullCut;
-                        $areaBaseMm2 = max(0.0, $areaBaseMm2 - $antBaseCut);
-                        $areaCapMm2  = max(0.0, $areaCapMm2 - max(0.0, $antFullCut - $antBaseCut));
-                        $areaUtMm2  += $antFullCut;
-                    }
+                    $areaAntMm2  = $antFullCut;
+                    $areaBaseMm2 = max(0.0, $areaBaseMm2 - $antBaseCut);
+                    $areaCapMm2  = max(0.0, $areaCapMm2 - max(0.0, $antFullCut - $antBaseCut));
+                    $areaUtMm2  += $antFullCut;
                 }
-
-                $antGeom = [
-                    'x1'        => $ax1,
-                    'x2'        => $ax2,
-                    'y_bot'     => ($antMode === 'standalone') ? 0.0 : $yUtTop,
-                    'y_top_1'   => self::evalCurve($crownPtsTot, $ax1),
-                    'y_top_2'   => self::evalCurve($crownPtsTot, $ax2),
-                    'offset_cl' => $antOffset,
-                    'width'     => $antWidth,
-                    'mode'      => $antMode,
-                ];
             }
+
+            $antGeom = [
+                'x1' => $ax1, 'x2' => $ax2,
+                'y_bot'     => ($antMode === 'standalone') ? 0.0 : $yUtTop,
+                'y_top_1'   => self::evalCurve($outerPts, $ax1),
+                'y_top_2'   => self::evalCurve($outerPts, $ax2),
+                'offset_cl' => $antOffset,
+                'width'     => $antWidth,
+                'mode'      => $antMode,
+            ];
         }
 
-        // Susun baris tabel dinamis (hanya komponen aktif)
         $headerCode = trim((string)($meta['code_no'] ?? ''));
         $comps      = $input['compounds'] ?? [];
         $buildRow   = static function (string $key, string $name, float $wMm, float $aMm2) use ($comps, $headerCode): array {
@@ -407,70 +447,39 @@ class TreadEngine
             $len  = (float)($c['length'] ?? 0);
             $grav = (float)($c['grav'] ?? 1.0);
             return array_merge([
-                'key'      => $key,
-                'name'     => $name,
+                'key' => $key, 'name' => $name,
                 'code_no'  => $headerCode !== '' ? $headerCode : trim((string)($c['code_no'] ?? '')),
                 'compd'    => trim((string)($c['compd'] ?? '')),
-                'width_mm' => $wMm,
-                'length'   => $len,
-                'no'       => (int)($c['no'] ?? 1),
-                'grav'     => $grav,
-                'area_mm2' => $aMm2,
+                'width_mm' => $wMm, 'length' => $len,
+                'no'       => (int)($c['no'] ?? 1), 'grav' => $grav, 'area_mm2' => $aMm2,
             ], self::computeMetrics($aMm2, $len, $grav));
         };
 
-        $rowsByKey = [];
-        $tableRows = [];
-
+        $rowsByKey = []; $tableRows = [];
         if ($antEn && $antMode === 'standalone' && $areaAntMm2 > 0) {
-            $rowsByKey['ant'] = $buildRow('ant', 'Antena', $antWidth, $areaAntMm2);
-            $tableRows[]      = $rowsByKey['ant'];
+            $rowsByKey['ant'] = $buildRow('ant', 'Antena', $antWidth, $areaAntMm2); $tableRows[] = $rowsByKey['ant'];
         }
         if ($baseEnabled && $baseGa > 0) {
-            $rowsByKey['base'] = $buildRow('base', 'Base Tread', $baseWidth, $areaBaseMm2);
-            $tableRows[]       = $rowsByKey['base'];
+            $rowsByKey['base'] = $buildRow('base', 'Base Tread', $baseWidth, $areaBaseMm2); $tableRows[] = $rowsByKey['base'];
         }
-
-        $rowsByKey['cap'] = $buildRow('cap', 'Cap Tread Ø ' . $capExtruder, $capWidth, $areaCapMm2);
-        $tableRows[]      = $rowsByKey['cap'];
-
+        $rowsByKey['cap'] = $buildRow('cap', 'Cap Tread Ø ' . $capExtruder, $capWidth, $areaCapMm2); $tableRows[] = $rowsByKey['cap'];
         if ($utEnabled && $utGa > 0) {
-            $rowsByKey['ut'] = $buildRow('ut', 'Under Tread', $utWidth, $areaUtMm2);
-            $tableRows[]     = $rowsByKey['ut'];
+            $rowsByKey['ut'] = $buildRow('ut', 'Under Tread', $utWidth, $areaUtMm2); $tableRows[] = $rowsByKey['ut'];
         }
         if ($wtEnabled && ($hasWingR || $hasWingL)) {
-            $rowsByKey['wt'] = $buildRow('wt', 'WT', $wtWidth, $areaWtMm2);
-            $tableRows[]     = $rowsByKey['wt'];
+            $rowsByKey['wt'] = $buildRow('wt', 'WT', $wtWidth, $areaWtMm2); $tableRows[] = $rowsByKey['wt'];
         }
 
         $totalAreaMm2 = $areaCapMm2 + $areaBaseMm2 + $areaUtMm2 + $areaWtMm2 + ($antMode === 'standalone' ? $areaAntMm2 : 0.0);
-        $maxGauge     = max(array_column($crownPtsTot, 'y') ?: [1.0]);
-
-        $displaySegs = [];
-        if ($hasWingL) {
-            $lx = 0.0;
-            foreach (array_reverse($wL['segments']) as $sw) {
-                $displaySegs[] = ['x1' => round($lx, 6), 'x2' => round($lx + $sw, 6), 'w' => $sw];
-                $lx += $sw;
-            }
-        }
-        for ($i = 0; $i < count($crownSegs); $i++) {
-            $displaySegs[] = [
-                'x1' => $crownPtsTot[$i]['x'],
-                'x2' => $crownPtsTot[$i + 1]['x'],
-                'w'  => $crownSegs[$i],
-            ];
-        }
-        if ($hasWingR) {
-            $rx = $xShR;
-            foreach ($wR['segments'] as $sw) {
-                $displaySegs[] = ['x1' => round($rx, 6), 'x2' => round($rx + $sw, 6), 'w' => $sw];
-                $rx += $sw;
-            }
+        $maxGauge     = max(array_column($outerPts, 'y') ?: [1.0]);
+        $displaySegs  = [];
+        for ($i = 0; $i < $nSeg; $i++) {
+            $displaySegs[] = ['x1' => $outerPts[$i]['x'], 'x2' => $outerPts[$i + 1]['x'], 'w' => $segs[$i]];
         }
 
         return [
             'errors'           => $errors,
+            'warnings'         => $warnings,
             'tread_type'       => $treadType,
             'is_half_draw'     => $isHalfDraw,
             'meta'             => $meta,
@@ -480,6 +489,8 @@ class TreadEngine
             'base_enabled'     => $baseEnabled,
             'base_ga'          => $baseGa,
             'wt_enabled'       => $wtEnabled,
+            'crown_stop'       => $crownStop,
+            'wt_tip_ga'        => $wtTipGa,
             'antenna_mode'     => $antMode,
             'total_width'      => $totalWidth,
             'crown_width'      => $crownWidth,
@@ -491,32 +502,20 @@ class TreadEngine
             'max_gauge'        => $maxGauge,
             'rows_by_key'      => $rowsByKey,
             'table_rows'       => $tableRows,
+            'marking'          => self::resolveMarking($input, $totalWidth),
             'geom'             => [
-                'is_half_draw'  => $isHalfDraw,
-                'draw_width'    => $drawWidth,
-                'x_cl'          => $xCl,
-                'y_ut_top'      => $yUtTop,
-                'y_base_top'    => $yBaseTop,
-                'x_sh_l'        => $xShL,
-                'y_sh_l'        => $yShL,
-                'x_sh_r'        => $xShR,
-                'y_sh_r'        => $yShR,
-                'x_ut_bot_l'    => $xUtBotL,
-                'x_ut_bot_r'    => $xUtBotR,
-                'x_ut_top_l'    => $xUtTopL,
-                'x_ut_top_r'    => $xUtTopR,
-                'x_base_top_l'  => $xBaseTopL,
-                'x_base_top_r'  => $xBaseTopR,
-                'x_tot_l'       => $xTotL,
-                'x_tot_r'       => $xTotR,
-                'has_wing_l'    => $hasWingL,
-                'has_wing_r'    => $hasWingR,
-                'wl_tip_ga'     => $wL['tip_ga'],
-                'wr_tip_ga'     => $wR['tip_ga'],
-                'crown_pts_tot' => $crownPtsTot,
-                'crown_pts_cap' => $crownPtsCap,
-                'display_segs'  => $displaySegs,
-                'antenna'       => $antGeom,
+                'is_half_draw' => $isHalfDraw, 'draw_width' => $drawWidth, 'x_cl' => $xCl,
+                'y_ut_top' => $yUtTop, 'y_base_top' => $yBaseTop,
+                'idx_sh_l' => $idxShL, 'idx_sh_r' => $idxShR,
+                'x_sh_l' => $xShL, 'y_sh_l' => $yShL, 'x_sh_r' => $xShR, 'y_sh_r' => $yShR,
+                'x_ut_bot_l' => $xUtBotL, 'x_ut_bot_r' => $xUtBotR,
+                'x_ut_top_l' => $xUtTopL, 'x_ut_top_r' => $xUtTopR,
+                'x_base_top_l' => $xBaseTopL, 'x_base_top_r' => $xBaseTopR,
+                'x_tot_l' => $xTotL, 'x_tot_r' => $xTotR,
+                'has_wing_l' => $hasWingL, 'has_wing_r' => $hasWingR,
+                'wl_tip_ga' => $wtTipGa, 'wr_tip_ga' => $wtTipGa,
+                'outer_pts' => $outerPts, 'crown_pts_tot' => $crownPtsTot, 'crown_pts_cap' => $crownPtsCap,
+                'display_segs' => $displaySegs, 'antenna' => $antGeom,
             ],
         ];
     }
@@ -549,78 +548,47 @@ class TreadSvgRenderer
 
     private static function buildPolygons(array $res): array
     {
-        $g      = $res['geom'];
-        $utEn   = !empty($res['ut_enabled']) && (float)$res['ut_ga'] > 0;
-        $baseEn = !empty($res['base_enabled']) && (float)$res['base_ga'] > 0;
-        $yUt    = $g['y_ut_top'];
-        $yBase  = $g['y_base_top'];
+        $g        = $res['geom'];
+        $outerPts = $g['outer_pts'];
+        $nPts     = count($outerPts);
+        $utEn     = !empty($res['ut_enabled']) && (float)$res['ut_ga'] > 0;
+        $baseEn   = !empty($res['base_enabled']) && (float)$res['base_ga'] > 0;
+        $yUt      = $g['y_ut_top'];
+        $yBase    = $g['y_base_top'];
 
-        $outer = [];
-        if ($g['has_wing_l']) {
-            $outer[] = ['x' => 0.0, 'y' => 0.0];
-            $outer[] = ['x' => 0.0, 'y' => $g['wl_tip_ga']];
-        } else {
-            $outer[] = ['x' => $g['x_sh_l'], 'y' => 0.0];
-        }
-        foreach ($g['crown_pts_tot'] as $pt) $outer[] = $pt;
-        if ($g['has_wing_r']) {
-            $outer[] = ['x' => $g['x_tot_r'], 'y' => $g['wr_tip_ga']];
-            $outer[] = ['x' => $g['x_tot_r'], 'y' => 0.0];
-        } else {
-            $outer[] = ['x' => $g['x_sh_r'], 'y' => 0.0];
-        }
+        $outer = array_merge([['x' => $outerPts[0]['x'], 'y' => 0.0]], $outerPts, [['x' => $outerPts[$nPts - 1]['x'], 'y' => 0.0]]);
+        $cap   = array_merge([['x' => $g['x_base_top_l'], 'y' => $yBase]], $g['crown_pts_tot'], [['x' => $g['x_base_top_r'], 'y' => $yBase]]);
 
-        $cap   = [['x' => $g['x_base_top_l'], 'y' => $yBase]];
-        foreach ($g['crown_pts_tot'] as $pt) $cap[] = $pt;
-        $cap[] = ['x' => $g['x_base_top_r'], 'y' => $yBase];
+        $base = $baseEn ? [
+            ['x' => $g['x_ut_top_l'], 'y' => $yUt], ['x' => $g['x_base_top_l'], 'y' => $yBase],
+            ['x' => $g['x_base_top_r'], 'y' => $yBase], ['x' => $g['x_ut_top_r'], 'y' => $yUt],
+        ] : [];
 
-        $base = [];
-        if ($baseEn) {
-            $base = [
-                ['x' => $g['x_ut_top_l'],   'y' => $yUt],
-                ['x' => $g['x_base_top_l'], 'y' => $yBase],
-                ['x' => $g['x_base_top_r'], 'y' => $yBase],
-                ['x' => $g['x_ut_top_r'],   'y' => $yUt],
-            ];
-        }
+        $ut = $utEn ? [
+            ['x' => $g['x_ut_bot_l'], 'y' => 0.0], ['x' => $g['x_ut_top_l'], 'y' => $yUt],
+            ['x' => $g['x_ut_top_r'], 'y' => $yUt], ['x' => $g['x_ut_bot_r'], 'y' => 0.0],
+        ] : [];
 
-        $ut = [];
-        if ($utEn) {
-            $ut = [
-                ['x' => $g['x_ut_bot_l'], 'y' => 0.0],
-                ['x' => $g['x_ut_top_l'], 'y' => $yUt],
-                ['x' => $g['x_ut_top_r'], 'y' => $yUt],
-                ['x' => $g['x_ut_bot_r'], 'y' => 0.0],
-            ];
-        }
+        $wtL = $g['has_wing_l'] ? [
+            ['x' => 0.0, 'y' => 0.0],
+            ['x' => 0.0, 'y' => $g['wl_tip_ga']],
+            ['x' => $g['x_sh_l'], 'y' => $g['y_sh_l']],
+            ['x' => $g['x_ut_bot_l'], 'y' => 0.0],
+        ] : [];
 
-        $wtL = [];
-        if ($g['has_wing_l']) {
-            $wtL = [
-                ['x' => 0.0,              'y' => 0.0],
-                ['x' => 0.0,              'y' => $g['wl_tip_ga']],
-                ['x' => $g['x_sh_l'],     'y' => $g['y_sh_l']],
-                ['x' => $g['x_ut_bot_l'], 'y' => 0.0],
-            ];
-        }
-        $wtR = [];
-        if ($g['has_wing_r']) {
-            $wtR = [
-                ['x' => $g['x_ut_bot_r'], 'y' => 0.0],
-                ['x' => $g['x_sh_r'],     'y' => $g['y_sh_r']],
-                ['x' => $g['x_tot_r'],    'y' => $g['wr_tip_ga']],
-                ['x' => $g['x_tot_r'],    'y' => 0.0],
-            ];
-        }
+        $wtR = $g['has_wing_r'] ? [
+            ['x' => $g['x_ut_bot_r'], 'y' => 0.0],
+            ['x' => $g['x_sh_r'], 'y' => $g['y_sh_r']],
+            ['x' => $g['x_tot_r'], 'y' => $g['wr_tip_ga']],
+            ['x' => $g['x_tot_r'], 'y' => 0.0],
+        ] : [];
 
         $ant = [];
         if (!empty($g['antenna'])) {
             $a = $g['antenna'];
             $ant = [
-                ['x' => $a['x1'], 'y' => $a['y_bot']],
-                ['x' => $a['x1'], 'y' => $a['y_top_1']],
-                ['x' => $a['x2'], 'y' => $a['y_top_2']],
-                ['x' => $a['x2'], 'y' => $a['y_bot']],
+                ['x' => $a['x1'], 'y' => $a['y_bot']], ['x' => $a['x1'], 'y' => $a['y_top_1']],
+                ['x' => $a['x2'], 'y' => $a['y_top_2']], ['x' => $a['x2'], 'y' => $a['y_bot']],
             ];
         }
 
@@ -633,7 +601,7 @@ class TreadSvgRenderer
     public static function renderSpecSheet(array $res): string
     {
         if (!empty($res['errors']) || empty($res['geom']) || $res['total_width'] <= 0) {
-            return '<div style="padding:18px;color:#b91c1c;">Kontur Tread belum dapat digambar. Periksa peringatan input di atas.</div>';
+            return '<div style="padding:14px;color:#b91c1c;">Kontur Tread belum dapat digambar. Periksa peringatan input di atas.</div>';
         }
 
         $g      = $res['geom'];
@@ -653,14 +621,14 @@ class TreadSvgRenderer
         $dimTopY   = 18;
         $dimInnerY = 38;
         $segTextY  = $isHalf ? 62 : 66;
-        $baseY     = 176;
-        $maxPlotH  = 78;
+        $baseY     = 168;
+        $maxPlotH  = 72;
         $scaleY    = $maxPlotH / $maxGa;
 
-        $gaCapY = $baseY + 28;
-        $gaWtY  = $baseY + 46;
-        $gaTotY = $baseY + 64;
-        $svgH   = $baseY + 82;
+        $gaCapY = $baseY + 25;
+        $gaWtY  = $baseY + 42;
+        $gaTotY = $baseY + 59;
+        $svgH   = $baseY + 74;
 
         $tx = static fn(float $x): float => round($padL + $x * $scaleX, 2);
         $ty = static fn(float $y): float => round($baseY - $y * $scaleY, 2);
@@ -672,11 +640,8 @@ class TreadSvgRenderer
             <marker id="tr-start" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 10 1.5 L 0 5 L 10 8.5 z" fill="#111"/></marker>
         </defs>';
 
-        // 1. DIMENSI LEBAR ATAS
-        $xLeftPx  = $tx(0.0);
-        $xRightPx = $tx($drawW);
-        $xShLPx   = $tx($g['x_sh_l']);
-        $xShRPx   = $tx($g['x_sh_r']);
+        $xLeftPx  = $tx(0.0); $xRightPx = $tx($drawW);
+        $xShLPx   = $tx($g['x_sh_l']); $xShRPx = $tx($g['x_sh_r']);
         $totLbl   = self::fmtClean((float)$res['total_width']);
         $crownLbl = self::fmtClean((float)$res['crown_width']);
 
@@ -685,7 +650,6 @@ class TreadSvgRenderer
             $svg[] = "<line x1='{$xRightPx}' y1='" . ($dimTopY - 6) . "' x2='{$xRightPx}' y2='{$baseY}' stroke='#111' stroke-width='0.85'/>";
             $svg[] = "<line x1='{$xLeftPx}' y1='{$dimTopY}' x2='{$xRightPx}' y2='{$dimTopY}' stroke='#111' stroke-width='1.0' marker-end='url(#tr-end)'/>";
             $svg[] = "<text x='" . round(($xLeftPx + $xRightPx) / 2, 2) . "' y='" . ($dimTopY - 4) . "' text-anchor='middle' font-size='11.5' font-weight='bold' fill='#111'>{$totLbl}</text>";
-
             if ($g['has_wing_r']) {
                 $svg[] = "<line x1='{$xShRPx}' y1='" . ($dimInnerY - 6) . "' x2='{$xShRPx}' y2='" . ($segTextY + 6) . "' stroke='#111' stroke-width='0.85'/>";
                 $svg[] = "<line x1='{$xLeftPx}' y1='{$dimInnerY}' x2='{$xShRPx}' y2='{$dimInnerY}' stroke='#111' stroke-width='1.0' marker-end='url(#tr-end)'/>";
@@ -696,7 +660,6 @@ class TreadSvgRenderer
             $svg[] = "<line x1='{$xRightPx}' y1='12' x2='{$xRightPx}' y2='{$baseY}' stroke='#111' stroke-width='0.85'/>";
             $svg[] = "<line x1='{$xLeftPx}' y1='{$dimTopY}' x2='{$xRightPx}' y2='{$dimTopY}' stroke='#111' stroke-width='1.0' marker-start='url(#tr-start)' marker-end='url(#tr-end)'/>";
             $svg[] = "<text x='" . round(($xLeftPx + $xRightPx) / 2, 2) . "' y='" . ($dimTopY - 4) . "' text-anchor='middle' font-size='11.5' font-weight='bold' fill='#111'>{$totLbl}</text>";
-
             if ($g['has_wing_l'] || $g['has_wing_r']) {
                 $svg[] = "<line x1='{$xShLPx}' y1='" . ($dimInnerY - 5) . "' x2='{$xShLPx}' y2='" . ($segTextY + 6) . "' stroke='#111' stroke-width='0.85'/>";
                 $svg[] = "<line x1='{$xShRPx}' y1='" . ($dimInnerY - 5) . "' x2='{$xShRPx}' y2='" . ($segTextY + 6) . "' stroke='#111' stroke-width='0.85'/>";
@@ -705,146 +668,93 @@ class TreadSvgRenderer
             }
         }
 
-        // 2. LABEL SEGMEN & PEMISAH VERTIKAL
         $segs = $g['display_segs'];
         $segCount = count($segs);
         foreach ($segs as $idx => $s) {
-            $px1   = $tx($s['x1']);
-            $px2   = $tx($s['x2']);
-            $cx    = round(($px1 + $px2) / 2, 2);
-            $segW  = $px2 - $px1;
+            $px1 = $tx($s['x1']); $px2 = $tx($s['x2']);
+            $cx = round(($px1 + $px2) / 2, 2);
+            $segW = $px2 - $px1;
             $fSize = ($segW < 18) ? '8.5' : (($segW < 28) ? '9.5' : '11');
-            $lbl   = self::fmtClean($s['w']);
-            $svg[] = "<text x='{$cx}' y='{$segTextY}' text-anchor='middle' font-size='{$fSize}' fill='#111'>{$lbl}</text>";
+            $svg[] = "<text x='{$cx}' y='{$segTextY}' text-anchor='middle' font-size='{$fSize}' fill='#111'>" . self::fmtClean($s['w']) . "</text>";
             if ($idx > 0 && $idx < $segCount) {
                 $svg[] = "<line x1='{$px1}' y1='" . ($segTextY - 11) . "' x2='{$px1}' y2='" . ($segTextY + 3) . "' stroke='#111' stroke-width='0.85'/>";
             }
         }
 
-        // 3. KONTUR LUAR, GARIS UT & BASE (TERBUKA DI CELAH ANTENA), & BATAS WT
-        $svg[] = '<polygon points="' . self::polyStr($polys['outer'], $tx, $ty) . '" fill="none" stroke="#111" stroke-width="1.35"/>';
-
+        $svg[]  = '<polygon points="' . self::polyStr($polys['outer'], $tx, $ty) . '" fill="none" stroke="#111" stroke-width="1.35"/>';
         $hasAnt = !empty($g['antenna']);
         $ax1Px  = $hasAnt ? $tx($g['antenna']['x1']) : 0.0;
         $ax2Px  = $hasAnt ? $tx($g['antenna']['x2']) : 0.0;
 
         if ($utEn) {
-            $yUtPx = $ty($g['y_ut_top']);
-            $xUtL  = $tx($g['x_ut_top_l']);
-            $xUtR  = $tx($g['x_ut_top_r']);
+            $yUtPx = $ty($g['y_ut_top']); $xUtL = $tx($g['x_ut_top_l']); $xUtR = $tx($g['x_ut_top_r']);
             if ($hasAnt) {
-                // Terbuka di celah antena (pola cerobong menyatu seperti TXE055 & tembus pada Opsi A)
-                if ($ax1Px > $xUtL + 0.4) {
-                    $svg[] = "<line x1='{$xUtL}' y1='{$yUtPx}' x2='{$ax1Px}' y2='{$yUtPx}' stroke='#111' stroke-width='1.0'/>";
-                }
-                if ($xUtR > $ax2Px + 0.4) {
-                    $svg[] = "<line x1='{$ax2Px}' y1='{$yUtPx}' x2='{$xUtR}' y2='{$yUtPx}' stroke='#111' stroke-width='1.0'/>";
-                }
+                if ($ax1Px > $xUtL + 0.4) $svg[] = "<line x1='{$xUtL}' y1='{$yUtPx}' x2='{$ax1Px}' y2='{$yUtPx}' stroke='#111' stroke-width='1.0'/>";
+                if ($xUtR > $ax2Px + 0.4) $svg[] = "<line x1='{$ax2Px}' y1='{$yUtPx}' x2='{$xUtR}' y2='{$yUtPx}' stroke='#111' stroke-width='1.0'/>";
             } else {
                 $svg[] = "<line x1='{$xUtL}' y1='{$yUtPx}' x2='{$xUtR}' y2='{$yUtPx}' stroke='#111' stroke-width='1.0'/>";
             }
         }
-
         if ($baseEn) {
-            $yBasePx = $ty($g['y_base_top']);
-            $xBaseL  = $tx($g['x_base_top_l']);
-            $xBaseR  = $tx($g['x_base_top_r']);
+            $yBasePx = $ty($g['y_base_top']); $xBaseL = $tx($g['x_base_top_l']); $xBaseR = $tx($g['x_base_top_r']);
             if ($hasAnt) {
-                if ($ax1Px > $xBaseL + 0.4) {
-                    $svg[] = "<line x1='{$xBaseL}' y1='{$yBasePx}' x2='{$ax1Px}' y2='{$yBasePx}' stroke='#111' stroke-width='1.0'/>";
-                }
-                if ($xBaseR > $ax2Px + 0.4) {
-                    $svg[] = "<line x1='{$ax2Px}' y1='{$yBasePx}' x2='{$xBaseR}' y2='{$yBasePx}' stroke='#111' stroke-width='1.0'/>";
-                }
+                if ($ax1Px > $xBaseL + 0.4) $svg[] = "<line x1='{$xBaseL}' y1='{$yBasePx}' x2='{$ax1Px}' y2='{$yBasePx}' stroke='#111' stroke-width='1.0'/>";
+                if ($xBaseR > $ax2Px + 0.4) $svg[] = "<line x1='{$ax2Px}' y1='{$yBasePx}' x2='{$xBaseR}' y2='{$yBasePx}' stroke='#111' stroke-width='1.0'/>";
             } else {
                 $svg[] = "<line x1='{$xBaseL}' y1='{$yBasePx}' x2='{$xBaseR}' y2='{$yBasePx}' stroke='#111' stroke-width='1.0'/>";
             }
         }
+        if ($g['has_wing_l']) $svg[] = "<line x1='" . $tx($g['x_sh_l']) . "' y1='" . $ty($g['y_sh_l']) . "' x2='" . $tx($g['x_ut_bot_l']) . "' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
+        if ($g['has_wing_r']) $svg[] = "<line x1='" . $tx($g['x_sh_r']) . "' y1='" . $ty($g['y_sh_r']) . "' x2='" . $tx($g['x_ut_bot_r']) . "' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
 
-        if ($g['has_wing_l']) {
-            $svg[] = "<line x1='" . $tx($g['x_sh_l']) . "' y1='" . $ty($g['y_sh_l']) . "' x2='" . $tx($g['x_ut_bot_l']) . "' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
-        }
-        if ($g['has_wing_r']) {
-            $svg[] = "<line x1='" . $tx($g['x_sh_r']) . "' y1='" . $ty($g['y_sh_r']) . "' x2='" . $tx($g['x_ut_bot_r']) . "' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
-        }
-
-        // 4. GARIS CL & ANTENA
         $xClPx = $tx($g['x_cl']);
         if (!$isHalf) {
-            $yClTop = $ty(TreadEngine::evalCurve($g['crown_pts_tot'], $g['x_cl']));
+            $yClTop = $ty(TreadEngine::evalCurve($g['outer_pts'], $g['x_cl']));
             $svg[] = "<line x1='{$xClPx}' y1='" . ($yClTop - 22) . "' x2='{$xClPx}' y2='" . ($baseY + 8) . "' stroke='#111' stroke-width='0.85' stroke-dasharray='6,2,1.5,2'/>";
             $svg[] = "<text x='{$xClPx}' y='" . ($yClTop - 25) . "' text-anchor='middle' font-size='9.5' font-weight='bold' fill='#111'>CL</text>";
         }
-
         if ($hasAnt) {
-            $a       = $g['antenna'];
-            $ay1Px   = $ty($a['y_top_1']);
-            $ay2Px   = $ty($a['y_top_2']);
-            $yAntBot = $ty($a['y_bot']);
-
+            $a = $g['antenna']; $ay1Px = $ty($a['y_top_1']); $ay2Px = $ty($a['y_top_2']); $yAntBot = $ty($a['y_bot']);
             if ($a['mode'] === 'standalone') {
-                // Mode Baris Mandiri (Opsi A): tembus sampai lantai dasar Y=0
-                $antPoly = "{$ax1Px},{$baseY} {$ax1Px},{$ay1Px} {$ax2Px},{$ay2Px} {$ax2Px},{$baseY}";
-                $svg[]   = "<polygon points='{$antPoly}' fill='#f1f5f9' stroke='none'/>";
-                $svg[]   = "<line x1='{$ax1Px}' y1='{$ay1Px}' x2='{$ax1Px}' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
-                $svg[]   = "<line x1='{$ax2Px}' y1='{$ay2Px}' x2='{$ax2Px}' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
+                $svg[] = "<polygon points='{$ax1Px},{$baseY} {$ax1Px},{$ay1Px} {$ax2Px},{$ay2Px} {$ax2Px},{$baseY}' fill='#f1f5f9' stroke='none'/>";
+                $svg[] = "<line x1='{$ax1Px}' y1='{$ay1Px}' x2='{$ax1Px}' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
+                $svg[] = "<line x1='{$ax2Px}' y1='{$ay2Px}' x2='{$ax2Px}' y2='{$baseY}' stroke='#111' stroke-width='1.05'/>";
             } else {
-                // Mode Gabung ke UT (gaya TXE055): dinding turun berhenti di garis UT, terbuka menyatu ke bawah
                 $svg[] = "<line x1='{$ax1Px}' y1='{$ay1Px}' x2='{$ax1Px}' y2='{$yAntBot}' stroke='#111' stroke-width='1.05'/>";
                 $svg[] = "<line x1='{$ax2Px}' y1='{$ay2Px}' x2='{$ax2Px}' y2='{$yAntBot}' stroke='#111' stroke-width='1.05'/>";
             }
 
-            // Dimensi offset CL -> GARIS TERDEKAT antena
             $offAbs = abs((float)$a['offset_cl']);
             if ($offAbs > 1e-4) {
                 $targetEdge = ($a['offset_cl'] > 0) ? $ax1Px : $ax2Px;
                 $edgeTopY   = ($a['offset_cl'] > 0) ? $ay1Px : $ay2Px;
                 $yOffDim    = min($ay1Px, $ay2Px) - 10;
-                $spanPx     = abs($targetEdge - $xClPx);
-                $markers    = ($spanPx >= 14) ? " marker-start='url(#tr-start)' marker-end='url(#tr-end)'" : '';
-
+                $markers    = (abs($targetEdge - $xClPx) >= 14) ? " marker-start='url(#tr-start)' marker-end='url(#tr-end)'" : '';
                 $svg[] = "<line x1='{$targetEdge}' y1='" . ($yOffDim - 4) . "' x2='{$targetEdge}' y2='{$edgeTopY}' stroke='#111' stroke-width='0.75'/>";
                 $svg[] = "<line x1='{$xClPx}' y1='{$yOffDim}' x2='{$targetEdge}' y2='{$yOffDim}' stroke='#111' stroke-width='0.85'{$markers}/>";
                 $svg[] = "<text x='" . round(($xClPx + $targetEdge) / 2, 2) . "' y='" . ($yOffDim - 3) . "' text-anchor='middle' font-size='9' font-weight='bold' fill='#111'>" . self::fmtClean($offAbs) . "</text>";
             }
-
-            // Label lebar antena (misal "2") di bawah garis dasar
-            $wAntLbl  = self::fmtClean((float)$a['width']);
-            $antMidPx = round(($ax1Px + $ax2Px) / 2, 2);
-            $svg[]    = "<text x='{$antMidPx}' y='" . ($baseY + 13) . "' text-anchor='middle' font-size='8.5' font-weight='bold' fill='#111'>{$wAntLbl}</text>";
+            $svg[] = "<text x='" . round(($ax1Px + $ax2Px) / 2, 2) . "' y='" . ($baseY + 13) . "' text-anchor='middle' font-size='8.5' font-weight='bold' fill='#111'>" . self::fmtClean((float)$a['width']) . "</text>";
         }
 
-        // 5. DERET ANGKA GA DI BAGIAN BAWAH
-        $lblX = 8;
-        $svg[] = "<text x='{$lblX}' y='{$gaCapY}' font-size='10.5' fill='#111'>CAP GA.</text>";
-        $svg[] = "<text x='{$lblX}' y='{$gaWtY}' font-size='10.5' fill='#111'>WT GA.</text>";
-        $svg[] = "<text x='{$lblX}' y='{$gaTotY}' font-size='10.5' fill='#111'>TOTAL GA. (UT GA.)</text>";
+        $svg[] = "<text x='8' y='{$gaCapY}' font-size='10.5' fill='#111'>CAP GA.</text>";
+        $svg[] = "<text x='8' y='{$gaWtY}' font-size='10.5' fill='#111'>WT GA.</text>";
+        $svg[] = "<text x='8' y='{$gaTotY}' font-size='10.5' fill='#111'>TOTAL GA. (UT GA.)</text>";
 
         $nCrown = count($g['crown_pts_cap']);
         $gaFont = ($nCrown > 15) ? '8.5' : (($nCrown > 10) ? '9.5' : '10.5');
-
         $lastCapX = -999.0;
         foreach ($g['crown_pts_cap'] as $i => $pt) {
             $px = $tx($pt['x']);
             if ($px - $lastCapX < 18) $px = $lastCapX + 18;
             $lastCapX = $px;
-            $capTxt = self::fmt($pt['y'], 1);
-            $totTxt = self::fmt($g['crown_pts_tot'][$i]['y'], 1);
-            $svg[] = "<text x='{$px}' y='{$gaCapY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$capTxt}</text>";
-            $svg[] = "<text x='{$px}' y='{$gaTotY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$totTxt}</text>";
+            $svg[] = "<text x='{$px}' y='{$gaCapY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>" . self::fmt($pt['y'], 1) . "</text>";
+            $svg[] = "<text x='{$px}' y='{$gaTotY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>" . self::fmt($g['crown_pts_tot'][$i]['y'], 1) . "</text>";
         }
-
-        if ($g['has_wing_l']) {
-            $xL   = $tx(0.0);
-            $wTxt = self::fmt($g['wl_tip_ga'], 1);
-            $svg[] = "<text x='{$xL}' y='{$gaTotY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$wTxt}</text>";
-        }
+        if ($g['has_wing_l']) $svg[] = "<text x='" . $tx(0.0) . "' y='{$gaTotY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>" . self::fmt($g['wl_tip_ga'], 1) . "</text>";
         if ($g['has_wing_r']) {
-            $xR   = $tx($g['x_tot_r']);
-            $wTxt = self::fmt($g['wr_tip_ga'], 1);
-            if ($isHalf) {
-                $svg[] = "<text x='{$xR}' y='{$gaWtY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$wTxt}</text>";
-            }
+            $xR = $tx($g['x_tot_r']); $wTxt = self::fmt($g['wr_tip_ga'], 1);
+            if ($isHalf) $svg[] = "<text x='{$xR}' y='{$gaWtY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$wTxt}</text>";
             $svg[] = "<text x='{$xR}' y='{$gaTotY}' text-anchor='middle' font-size='{$gaFont}' fill='#111'>{$wTxt}</text>";
         }
 
@@ -853,7 +763,7 @@ class TreadSvgRenderer
     }
 
     /**
-     * [GRAFIK PRATINJAU BERWARNA LIVE WORKSPACE]
+     * [GRAFIK PRATINJAU KONTUR BERWARNA — LIVE SYNC 1]
      */
     public static function renderPreviewChart(array $res): string
     {
@@ -866,47 +776,17 @@ class TreadSvgRenderer
         $rows  = $res['rows_by_key'];
 
         $legendItems = [];
-        if (!empty($rows['cap'])) {
-            $legendItems[] = [
-                'fill' => TreadEngine::COLORS['cap']['fill'], 'stroke' => TreadEngine::COLORS['cap']['stroke'],
-                'label' => $rows['cap']['name'] . ' (' . number_format((float)$rows['cap']['sec_area_cm2'], 3, '.', '') . ' cm²)',
-            ];
-        }
-        if (!empty($rows['base'])) {
-            $legendItems[] = [
-                'fill' => TreadEngine::COLORS['base']['fill'], 'stroke' => TreadEngine::COLORS['base']['stroke'],
-                'label' => 'Base Tread (' . number_format((float)$rows['base']['sec_area_cm2'], 3, '.', '') . ' cm²)',
-            ];
-        }
-        if (!empty($rows['ut'])) {
-            $legendItems[] = [
-                'fill' => TreadEngine::COLORS['ut']['fill'], 'stroke' => TreadEngine::COLORS['ut']['stroke'],
-                'label' => 'Under Tread (' . number_format((float)$rows['ut']['sec_area_cm2'], 3, '.', '') . ' cm²)',
-            ];
-        }
-        if (!empty($rows['wt'])) {
-            $legendItems[] = [
-                'fill' => TreadEngine::COLORS['wt']['fill'], 'stroke' => TreadEngine::COLORS['wt']['stroke'],
-                'label' => 'WT (' . number_format((float)$rows['wt']['sec_area_cm2'], 3, '.', '') . ' cm²)',
-            ];
-        }
+        if (!empty($rows['cap']))  $legendItems[] = ['fill' => TreadEngine::COLORS['cap']['fill'],  'stroke' => TreadEngine::COLORS['cap']['stroke'],  'label' => $rows['cap']['name'] . ' (' . number_format((float)$rows['cap']['sec_area_cm2'], 3, '.', '') . ' cm²)'];
+        if (!empty($rows['base'])) $legendItems[] = ['fill' => TreadEngine::COLORS['base']['fill'], 'stroke' => TreadEngine::COLORS['base']['stroke'], 'label' => 'Base Tread (' . number_format((float)$rows['base']['sec_area_cm2'], 3, '.', '') . ' cm²)'];
+        if (!empty($rows['ut']))   $legendItems[] = ['fill' => TreadEngine::COLORS['ut']['fill'],   'stroke' => TreadEngine::COLORS['ut']['stroke'],   'label' => 'Under Tread (' . number_format((float)$rows['ut']['sec_area_cm2'], 3, '.', '') . ' cm²)'];
+        if (!empty($rows['wt']))   $legendItems[] = ['fill' => TreadEngine::COLORS['wt']['fill'],   'stroke' => TreadEngine::COLORS['wt']['stroke'],   'label' => 'WT (' . number_format((float)$rows['wt']['sec_area_cm2'], 3, '.', '') . ' cm²)'];
         if (!empty($g['antenna'])) {
-            $antTag = ($g['antenna']['mode'] === 'standalone') ? 'Mandiri' : '→ UT';
-            $legendItems[] = [
-                'fill' => TreadEngine::COLORS['ant']['fill'], 'stroke' => TreadEngine::COLORS['ant']['stroke'],
-                'label' => 'Antena (' . number_format((float)$res['antenna_area_cm2'], 3, '.', '') . ' cm² ' . $antTag . ')',
-            ];
+            $tag = ($g['antenna']['mode'] === 'standalone') ? 'Compd Terpisah' : 'Gabung UT';
+            $legendItems[] = ['fill' => TreadEngine::COLORS['ant']['fill'], 'stroke' => TreadEngine::COLORS['ant']['stroke'], 'label' => 'Antena (' . number_format((float)$res['antenna_area_cm2'], 3, '.', '') . ' cm² ' . $tag . ')'];
         }
 
-        $w     = 1080;
-        $padL  = 44;
-        $padR  = 24;
-        $padT  = 28;
-        $plotH = 230;
-        $padB  = 64;
-        $h     = $padT + $plotH + $padB;
-        $plotW = $w - $padL - $padR;
-
+        $w = 1080; $padL = 44; $padR = 24; $padT = 28; $plotH = 225; $padB = 62;
+        $h = $padT + $plotH + $padB; $plotW = $w - $padL - $padR;
         $tx = static fn(float $x): float => round($padL + ($x / $drawW) * $plotW, 2);
         $ty = static fn(float $y): float => round($padT + $plotH - ($y / $maxY) * $plotH, 2);
 
@@ -919,7 +799,6 @@ class TreadSvgRenderer
             $svg[] = "<line x1='{$padL}' y1='{$py}' x2='" . ($w - $padR) . "' y2='{$py}' stroke='#e2e8f0' stroke-width='1'/>";
             $svg[] = "<text x='" . ($padL - 8) . "' y='" . ($py + 4) . "' text-anchor='end' font-size='11' fill='#64748b'>{$y}</text>";
         }
-
         $stepX = ($drawW > 180) ? 20 : 10;
         for ($x = 0; $x <= $drawW; $x += $stepX) {
             $px = $tx((float)$x);
@@ -928,29 +807,13 @@ class TreadSvgRenderer
         }
         $svg[] = "<line x1='{$padL}' y1='{$ty(0.0)}' x2='" . ($w - $padR) . "' y2='{$ty(0.0)}' stroke='#64748b' stroke-width='1.2'/>";
 
-        foreach ([
-            ['cap',  $polys['cap'],  0.82, 1.4],
-            ['base', $polys['base'], 0.90, 1.5],
-            ['ut',   $polys['ut'],   0.92, 1.5],
-            ['wt',   $polys['wtL'],  0.92, 1.5],
-            ['wt',   $polys['wtR'],  0.92, 1.5],
-        ] as [$ck, $polyPts, $op, $sw]) {
-            if (!empty($polyPts)) {
-                $svg[] = '<polygon points="' . self::polyStr($polyPts, $tx, $ty) . '" fill="' . TreadEngine::COLORS[$ck]['fill'] . '" fill-opacity="' . $op . '" stroke="' . TreadEngine::COLORS[$ck]['stroke'] . '" stroke-width="' . $sw . '"/>';
-            }
+        foreach ([['cap',$polys['cap'],0.82,1.4],['base',$polys['base'],0.90,1.5],['ut',$polys['ut'],0.92,1.5],['wt',$polys['wtL'],0.92,1.5],['wt',$polys['wtR'],0.92,1.5]] as [$ck,$pts,$op,$sw]) {
+            if (!empty($pts)) $svg[] = '<polygon points="' . self::polyStr($pts, $tx, $ty) . '" fill="' . TreadEngine::COLORS[$ck]['fill'] . '" fill-opacity="' . $op . '" stroke="' . TreadEngine::COLORS[$ck]['stroke'] . '" stroke-width="' . $sw . '"/>';
         }
 
-        // Render Antena pada Pratinjau (terbuka di bawah pada mode Gabung UT / TXE055)
         if (!empty($polys['ant']) && !empty($g['antenna'])) {
-            $a     = $g['antenna'];
-            $ax1Px = $tx($a['x1']);
-            $ax2Px = $tx($a['x2']);
-            $ay1Px = $ty($a['y_top_1']);
-            $ay2Px = $ty($a['y_top_2']);
-            $yBot  = $ty($a['y_bot']);
-
+            $a = $g['antenna']; $ax1Px = $tx($a['x1']); $ax2Px = $tx($a['x2']); $ay1Px = $ty($a['y_top_1']); $ay2Px = $ty($a['y_top_2']); $yBot = $ty($a['y_bot']);
             if ($a['mode'] === 'merge_ut') {
-                // Cerobong terbuka menyatu ke UT (tanpa garis bawah penutup)
                 $svg[] = '<polygon points="' . self::polyStr($polys['ant'], $tx, $ty) . '" fill="' . TreadEngine::COLORS['ant']['fill'] . '" fill-opacity="0.95" stroke="none"/>';
                 $svg[] = "<line x1='{$ax1Px}' y1='{$ay1Px}' x2='{$ax1Px}' y2='{$yBot}' stroke='" . TreadEngine::COLORS['ant']['stroke'] . "' stroke-width='1.8'/>";
                 $svg[] = "<line x1='{$ax2Px}' y1='{$ay2Px}' x2='{$ax2Px}' y2='{$yBot}' stroke='" . TreadEngine::COLORS['ant']['stroke'] . "' stroke-width='1.8'/>";
@@ -959,38 +822,146 @@ class TreadSvgRenderer
             }
         }
 
-        // Garis CL
         $xClPx = $tx($g['x_cl']);
         $svg[] = "<line x1='{$xClPx}' y1='" . ($padT - 6) . "' x2='{$xClPx}' y2='" . ($padT + $plotH) . "' stroke='#475569' stroke-width='1.2' stroke-dasharray='5,3'/>";
         $svg[] = "<text x='{$xClPx}' y='" . ($padT - 10) . "' text-anchor='middle' font-size='10.5' font-weight='700' fill='#334155'>CL</text>";
 
-        // Kurva garis luar TOT GA
-        $topLinePts = [];
-        if ($g['has_wing_l']) $topLinePts[] = ['x' => 0.0, 'y' => $g['wl_tip_ga']];
-        foreach ($g['crown_pts_tot'] as $p) $topLinePts[] = $p;
-        if ($g['has_wing_r']) $topLinePts[] = ['x' => $g['x_tot_r'], 'y' => $g['wr_tip_ga']];
-
-        $svg[] = '<polyline points="' . self::polyStr($topLinePts, $tx, $ty) . '" fill="none" stroke="#ea580c" stroke-width="2.1"/>';
+        $svg[] = '<polyline points="' . self::polyStr($g['outer_pts'], $tx, $ty) . '" fill="none" stroke="#ea580c" stroke-width="2.1"/>';
         $lastLblX = -999.0;
-        foreach ($topLinePts as $p) {
-            $cx = $tx($p['x']);
-            $cy = $ty($p['y']);
-            $svg[] = "<circle cx='{$cx}' cy='{$cy}' r='3' fill='#ea580c'/>";
-            if ($cx - $lastLblX >= 24) {
-                $lbl = number_format($p['y'], 1, '.', '');
-                $svg[] = "<text x='{$cx}' y='" . ($cy - 8) . "' text-anchor='middle' font-size='10' font-weight='600' fill='#9a3412'>{$lbl}</text>";
-                $lastLblX = $cx;
+        foreach ($g['outer_pts'] as $p) {
+            $cx = $tx($p['x']); $cy = $ty($p['y']);
+            $isMidWt = (($p['zone'] ?? 'crown') === 'wt_mid');
+            if ($isMidWt) {
+                $svg[] = "<circle cx='{$cx}' cy='{$cy}' r='2.2' fill='#fff' stroke='#059669' stroke-width='1.4'/>";
+            } else {
+                $svg[] = "<circle cx='{$cx}' cy='{$cy}' r='3' fill='#ea580c'/>";
+                if ($cx - $lastLblX >= 24) {
+                    $svg[] = "<text x='{$cx}' y='" . ($cy - 8) . "' text-anchor='middle' font-size='10' font-weight='600' fill='#9a3412'>" . number_format($p['y'], 1, '.', '') . "</text>";
+                    $lastLblX = $cx;
+                }
             }
         }
 
-        // Legenda
         $colW = floor($plotW / max(1, count($legendItems)));
         foreach ($legendItems as $i => $item) {
-            $lx  = $padL + ($i * $colW);
-            $ly  = $padT + $plotH + 44;
-            $lbl = htmlspecialchars($item['label'], ENT_QUOTES, 'UTF-8');
+            $lx = $padL + ($i * $colW); $ly = $padT + $plotH + 44;
             $svg[] = "<rect x='{$lx}' y='" . ($ly - 10) . "' width='12' height='12' fill='{$item['fill']}' stroke='{$item['stroke']}' stroke-width='1.5'/>";
-            $svg[] = "<text x='" . ($lx + 16) . "' y='{$ly}' font-size='11' fill='#1e293b'>{$lbl}</text>";
+            $svg[] = "<text x='" . ($lx + 16) . "' y='{$ly}' font-size='11' fill='#1e293b'>" . htmlspecialchars($item['label'], ENT_QUOTES, 'UTF-8') . "</text>";
+        }
+
+        $svg[] = '</svg>';
+        return implode("\n", $svg);
+    }
+
+    /**
+     * [TAHAP 2: BLOK KODE BESAR + MARKING HORIZONTAL 2 mm (±1 mm) + PENGGARIS FLEKSIBEL 1:1 mm]
+     */
+    public static function renderMarkingBlock(array $res, bool $forPrint = false): string
+    {
+        $m       = $res['marking'] ?? [];
+        $enabled = !empty($m['enabled']);
+        $isLeft  = (($m['side'] ?? 'right') === 'left');
+        $bigCode = htmlspecialchars((string)($m['big_code'] ?? ''), ENT_QUOTES, 'UTF-8');
+        $slots   = $m['slots'] ?? [];
+
+        $svgW      = 188.0;
+        $svgH      = 118.0;
+        $yRulTop   = 4.0;
+        $yRulBot   = 114.0;
+        $xRulStart = 160.0;
+
+        $yCl   = $isLeft ? 94.0 : 24.0;
+        $mmMin = $isLeft ? -90  : -20;
+        $mmMax = $isLeft ? 20   : 90;
+        $dir   = $isLeft ? -1.0 : 1.0;
+
+        $midL = 28.0; $midR = 128.0; $midW = $midR - $midL; $midC = ($midL + $midR) / 2.0;
+
+        $sizeAttr = $forPrint
+            ? 'width="188mm" height="118mm" style="display:block;width:188mm;height:118mm;font-family:Arial,Helvetica,sans-serif;"'
+            : 'width="100%" style="display:block;max-width:760px;height:auto;margin:0 auto;background:#fff;font-family:Arial,Helvetica,sans-serif;"';
+
+        $svg = [];
+        $svg[] = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' . $svgW . ' ' . $svgH . '" ' . $sizeAttr . '>';
+
+        if ($bigCode !== '') {
+            $yCode = $isLeft ? 109.5 : 19.5;
+            $svg[] = "<text x='{$midC}' y='{$yCode}' text-anchor='middle' font-family='Georgia,Times New Roman,serif' font-size='14.5' font-weight='bold' letter-spacing='0.5' fill='#111'>{$bigCode}</text>";
+        }
+
+        $svg[] = "<line x1='2' y1='{$yCl}' x2='{$xRulStart}' y2='{$yCl}' stroke='#111' stroke-width='0.55'/>";
+
+        if ($enabled && !empty($slots)) {
+            foreach ($slots as $s) {
+                $yM = round($yCl + $dir * (float)$s['cum_cl'], 3);
+                if ($yM < $yRulTop - 0.1 || $yM > $yRulBot + 0.1) continue;
+                $yTop = round($yM - 1.0, 3);
+                $yBot = round($yM + 1.0, 3);
+                $hex  = $s['hex'];
+
+                $svg[] = "<rect x='2' y='{$yTop}' width='" . ($xRulStart - 2.0) . "' height='2.0' fill='{$hex}' stroke='none'/>";
+                $svg[] = "<line x1='2' y1='{$yTop}' x2='{$xRulStart}' y2='{$yTop}' stroke='#111111' stroke-width='0.22'/>";
+                $svg[] = "<line x1='2' y1='{$yBot}' x2='{$xRulStart}' y2='{$yBot}' stroke='#111111' stroke-width='0.22'/>";
+                $svg[] = "<line x1='2' y1='{$yM}' x2='{$xRulStart}' y2='{$yM}' stroke='#111111' stroke-width='0.28'/>";
+            }
+        }
+
+        if (!$isLeft) {
+            $svg[] = "<rect x='{$midL}' y='25' width='{$midW}' height='88' fill='#ffffff' stroke='none'/>";
+            $yBrkBot = 37.0; $yBrkTop = 33.5; $yBrkCol = 31.8; $yBrkNum = 35.6; $yBrkCl = 29.8;
+            $yGridTop = 39.5;
+            $yDispTop = 53.0; $dispH = 59.0;
+        } else {
+            $svg[] = "<rect x='{$midL}' y='5' width='{$midW}' height='88' fill='#ffffff' stroke='none'/>";
+            $yDispTop = 6.0;  $dispH = 59.0;
+            $yGridTop = 67.5;
+            $yBrkBot = 91.5; $yBrkTop = 88.0; $yBrkCol = 86.2; $yBrkNum = 90.0; $yBrkCl = 84.5;
+        }
+
+        $cellW  = 20.0;
+        $xStart = 44.0;
+        $svg[]  = "<text x='" . ($xStart + 3 * $cellW + 2.5) . "' y='{$yBrkCl}' font-size='3.0' font-weight='bold' fill='#111'>CL</text>";
+
+        for ($k = 0; $k < 3; $k++) {
+            $x1 = $xStart + (2 - $k) * $cellW;
+            $x2 = $x1 + $cellW;
+            $xc = ($x1 + $x2) / 2.0;
+
+            $svg[] = "<polyline points='{$x1},{$yBrkTop} {$x1},{$yBrkBot} {$x2},{$yBrkBot} {$x2},{$yBrkTop}' fill='none' stroke='#111' stroke-width='0.38'/>";
+
+            if ($enabled && isset($slots[$k])) {
+                $s     = $slots[$k];
+                $cName = htmlspecialchars($s['color'], ENT_QUOTES, 'UTF-8');
+                $dLbl  = self::fmtClean((float)$s['dist']);
+                $tCol  = $s['text'];
+                $svg[] = "<text x='{$xc}' y='{$yBrkCol}' text-anchor='middle' font-size='2.8' font-weight='bold' fill='{$tCol}'>{$cName}</text>";
+                $svg[] = "<text x='{$xc}' y='{$yBrkNum}' text-anchor='middle' font-size='2.9' font-weight='bold' fill='#111'>{$dLbl}</text>";
+            }
+        }
+
+        $gridH = 11.0;
+        $svg[] = "<rect x='{$midL}' y='{$yGridTop}' width='{$midW}' height='{$gridH}' fill='#ffffff' stroke='#111' stroke-width='0.35'/>";
+        $svg[] = "<line x1='{$midL}' y1='" . ($yGridTop + $gridH / 2.0) . "' x2='{$midR}' y2='" . ($yGridTop + $gridH / 2.0) . "' stroke='#111' stroke-width='0.3'/>";
+        foreach ([44.0, 64.0, 84.0, 104.0] as $vx) {
+            $svg[] = "<line x1='{$vx}' y1='{$yGridTop}' x2='{$vx}' y2='" . ($yGridTop + $gridH) . "' stroke='#111' stroke-width='0.3'/>";
+        }
+
+        $svg[] = "<rect x='{$midL}' y='{$yDispTop}' width='{$midW}' height='{$dispH}' fill='#ffffff' stroke='#111' stroke-width='0.35'/>";
+        $svg[] = "<line x1='{$midL}' y1='" . ($yDispTop + 6.0) . "' x2='{$midR}' y2='" . ($yDispTop + 6.0) . "' stroke='#111' stroke-width='0.3'/>";
+        $svg[] = "<text x='{$midC}' y='" . ($yDispTop + 4.3) . "' text-anchor='middle' font-size='3.1' text-decoration='underline' fill='#111'>Disposisi Tech Extruding ke Diesman</text>";
+        $svg[] = "<line x1='{$midL}' y1='" . ($yDispTop + 32.5) . "' x2='{$midR}' y2='" . ($yDispTop + 32.5) . "' stroke='#111' stroke-width='0.3'/>";
+
+        for ($mm = $mmMin; $mm <= $mmMax; $mm++) {
+            $ry = $yCl + (float)$mm;
+            if ($mm % 10 === 0) {
+                $svg[] = "<line x1='{$xRulStart}' y1='{$ry}' x2='180.5' y2='{$ry}' stroke='#111' stroke-width='0.35'/>";
+                $lbl   = ($mm === 0) ? '0' : (string)$mm;
+                $svg[] = "<text x='181.5' y='" . ($ry + 1.0) . "' font-size='2.65' font-weight='bold' fill='#111'>{$lbl}</text>";
+            } elseif ($mm % 5 === 0) {
+                $svg[] = "<line x1='{$xRulStart}' y1='{$ry}' x2='175.5' y2='{$ry}' stroke='#111' stroke-width='0.28'/>";
+            } else {
+                $svg[] = "<line x1='{$xRulStart}' y1='{$ry}' x2='171.0' y2='{$ry}' stroke='#111' stroke-width='0.20'/>";
+            }
         }
 
         $svg[] = '</svg>';
